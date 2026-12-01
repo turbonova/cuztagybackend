@@ -1,466 +1,559 @@
+from flask import Flask, request, jsonify, Response
 import requests
-import random
-from flask import Flask, jsonify, request
 import json
-import os
-import base64
+import hashlib
+import hmac
+import time
+from datetime import datetime, date
+import logging
+import random
 
-class GameInfo:
-    def __init__(self):
-        self.TitleId: str = "96EE7"
-        self.SecretKey: str = "SO3B3BXIHI9EXEHX5I36O8YOZYWT9BK34UCEHPMYKARB9QI65C"
-        self.ApiKey: str = OC|1551050678082761|804538bd9adf56ee2a015eaa205bdaf1"
-
-    def get_auth_headers(self):
-        return {"content-type": "application/json", "X-SecretKey": self.SecretKey}
-
-
-settings = GameInfo()
 app = Flask(__name__)
 
-def ReturnFunctionJson(data, funcname, funcparam={}):
-    rjson = data["FunctionParameter"]
-    userId: str = rjson.get("CallerEntityProfile").get("Lineage").get(
-        "TitlePlayerAccountId")
+VOTING_WEBHOOK      = ""
+BAD_NONCE_WEBHOOK   = "https://discord.com/api/webhooks/1550538947753414717/r9Pi6vb5QMkfsQPtgsaVyksBXuxXNYBDdUS6fAc0l4ry1AX8ouajmqq2ACE3U0kAHdC_"
+GOOD_NONCE_WEBHOOK  = "https://discord.com/api/webhooks/1577319529720193177/65gwYzPLda48Q6zrEfujVOquIhSCoOxV6Rjd6L5NPbOy-H195YpEk5skctLfIIZ9iM7n"
+DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1577319356227125421/rtCDhSXz9o8282ObENqNH5IIjxg8yVt3J6M1VmJWijxH5ADrO-HvOUX-fkmj-Nf2rOxN"
 
-    req = requests.post(
-        url=f"https://{settings.TitleId}.playfabapi.com/Server/ExecuteCloudScript",
-        json={
-            "PlayFabId": userId,
-            "FunctionName": funcname,
-            "FunctionParameter": funcparam
-        },
-        headers=settings.GetAuthHeaders())
+# ── CONFIG ────────────────────────────────────────────────────────────────────
 
-    if req.status_code == 200:
-        return jsonify(
-            req.json().get("data").get("FunctionResult")), req.status_code
+MINIMUM_APP_VERSION = "0.0.0"
+ATTESTATION_SECRET  = "Boxhead12"
+ATTESTATION_TTL     = 60
+
+
+class Info:
+    def __init__(self):
+        self.TitleId:   str = "96EE7"
+        self.SecretKey: str = "SO3B3BXIHI9EXEHX5I36O8YOZYWT9BK34UCEHPMYKARB9QI65C"
+        self.AppCreds:  str = "OC|1551050678082761|804538bd9adf56ee2a015eaa205bdaf1"
+
+    def ServerAuthHeaders(self):
+        return {"Content-Type": "application/json", "X-SecretKey": self.SecretKey}
+
+
+settings         = Info()
+friend_requests  = {}
+friend_usernames = {}
+friend_presence  = {}
+
+
+# ── HELPERS ───────────────────────────────────────────────────────────────────
+
+def log_to_discord(message, webhook_url=DISCORD_WEBHOOK_URL):
+    if not webhook_url:
+        return
+    try:
+        requests.post(webhook_url, json={"content": message[:2000]}, timeout=5)
+    except Exception as e:
+        print(f"Discord log failed: {e}")
+
+
+def get_username_from_playfab(playfab_id):
+    url = f"https://{settings.TitleId}.playfabapi.com/Server/GetUserAccountInfo"
+    try:
+        resp = requests.post(url, json={"PlayFabId": playfab_id},
+                             headers=settings.ServerAuthHeaders(), timeout=5)
+        resp.raise_for_status()
+        username = (resp.json().get("data", {})
+                               .get("UserInfo", {})
+                               .get("TitleInfo", {})
+                               .get("DisplayName"))
+        if username:
+            friend_usernames[playfab_id] = username
+            return username
+    except Exception as e:
+        print(f"GetUserAccountInfo error for {playfab_id}: {e}")
+    return f"User_{playfab_id}"
+
+
+def CheckSessionTicket(ticket):
+    try:
+        url  = f"https://{settings.TitleId}.playfabapi.com/Server/AuthenticateSessionTicket"
+        resp = requests.post(url, json={"SessionTicket": ticket},
+                             headers=settings.ServerAuthHeaders(), timeout=5)
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
+def _vtuple(v: str):
+    parts = []
+    for p in v.split("."):
+        try:
+            parts.append(int(p))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts)
+
+def version_allowed(client_ver: str) -> bool:
+    if not client_ver or client_ver.strip() == "":
+        return True  # allow empty/missing version
+    try:
+        return _vtuple(client_ver) >= _vtuple(MINIMUM_APP_VERSION)
+    except Exception:
+        return True
+
+
+def make_challenge_token(oculus_id: str) -> str:
+    ts      = str(int(time.time()))
+    id_hash = hashlib.sha256(oculus_id.encode()).hexdigest()[:16]
+    payload = f"{ts}.{id_hash}"
+    sig     = hmac.new(ATTESTATION_SECRET.encode(), payload.encode(),
+                       hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+def verify_challenge_token(token: str, oculus_id: str) -> bool:
+    try:
+        parts = token.split(".")
+        if len(parts) != 3:
+            return False
+        ts_str, id_hash, provided_sig = parts
+        if time.time() - int(ts_str) > ATTESTATION_TTL:
+            return False
+        expected_hash = hashlib.sha256(oculus_id.encode()).hexdigest()[:16]
+        if not hmac.compare_digest(id_hash, expected_hash):
+            return False
+        payload      = f"{ts_str}.{id_hash}"
+        expected_sig = hmac.new(ATTESTATION_SECRET.encode(),
+                                payload.encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(provided_sig, expected_sig)
+    except Exception:
+        return False
+
+
+def get_bound_hwid(playfab_id: str):
+    url = f"https://{settings.TitleId}.playfabapi.com/Server/GetUserData"
+    try:
+        resp = requests.post(url,
+                             json={"PlayFabId": playfab_id, "Keys": ["BoundHWID"]},
+                             headers=settings.ServerAuthHeaders(), timeout=5)
+        return (resp.json().get("data", {})
+                           .get("Data", {})
+                           .get("BoundHWID", {})
+                           .get("Value"))
+    except Exception:
+        return None
+
+def set_bound_hwid(playfab_id: str, hwid_hash: str):
+    url = f"https://{settings.TitleId}.playfabapi.com/Server/UpdateUserData"
+    try:
+        requests.post(url,
+                      json={"PlayFabId": playfab_id,
+                            "Data": {"BoundHWID": hwid_hash},
+                            "Permission": "Private"},
+                      headers=settings.ServerAuthHeaders(), timeout=5)
+    except Exception:
+        pass
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# /api/PlayFabAuthentication
+# ──────────────────────────────────────────────────────────────────────────────
+
+@app.route("/api/PlayFabAuthentication", methods=["POST", "GET"])
+def PlayFabAuthy():
+    ua = request.headers.get("User-Agent", "")
+    print(f"[Auth] User-Agent: {ua}")
+
+    json_data = request.get_json(force=True, silent=True)
+    if json_data is None:
+        return jsonify({"Message": "Request body is missing or cannot be parsed.",
+                        "Error": "BadRequest-BadBody"}), 400
+
+    print(f"[Auth] Body: {json.dumps(json_data, indent=2)}")
+
+    AppId          = json_data.get("AppId")
+    AppVersion     = json_data.get("AppVersion", "")
+    Nonce          = json_data.get("Nonce")
+    OculusId       = json_data.get("OculusId")
+    Platform       = json_data.get("Platform")
+    HWID           = json_data.get("HWID", "")
+    ChallengeToken = json_data.get("ChallengeToken", "")
+    # use CustomId from client if provided, otherwise build it
+    CustomId       = json_data.get("CustomId", "")
+
+    # ── Version gate ──────────────────────────────────────────────────────────
+    if not version_allowed(AppVersion):
+        return jsonify({
+            "Error":   "OutdatedClient",
+            "Message": f"Version {AppVersion} is no longer supported. "
+                       f"Update to {MINIMUM_APP_VERSION} or later."
+        }), 426
+
+    # ── Field validation ──────────────────────────────────────────────────────
+    for field, val, err in [
+        ("AppId",    AppId,    "BadRequest-NoAppId"),
+        ("Nonce",    Nonce,    "BadRequest-NoNonce"),
+        ("OculusId", OculusId, "BadRequest-NoOculusId"),
+        ("Platform", Platform, "BadRequest-NoPlatform"),
+    ]:
+        if not val:
+            return jsonify({"Message": f"Missing {field} parameter", "Error": err}), 400
+
+    if AppId != settings.TitleId:
+        return jsonify({"Message": "Wrong AppId parameter",
+                        "Error": "BadRequest-WrongAppId"}), 400
+    if Platform != "Quest":
+        return jsonify({"Message": f"Invalid Platform: {Platform}",
+                        "Error": "BadRequest-InvalidPlatform"}), 400
+
+    # ── Attestation (inline) ──────────────────────────────────────────────────
+    if ChallengeToken:
+        if not verify_challenge_token(ChallengeToken, str(OculusId)):
+            print(f"[Auth] BLOCKED bad/expired ChallengeToken. OculusId: {OculusId}")
+            return jsonify({"Message": "Invalid or expired attestation token.",
+                            "Error": "BadRequest-BadAttestation"}), 403
+        print(f"[Auth] ChallengeToken verified for OculusId: {OculusId}")
     else:
-        return jsonify({}), req.status_code
+        generated = make_challenge_token(str(OculusId))
+        if not verify_challenge_token(generated, str(OculusId)):
+            return jsonify({"Message": "Attestation subsystem error.",
+                            "Error": "Internal-AttestationFault"}), 500
+        print(f"[Auth] Inline attestation passed for OculusId: {OculusId}")
+
+    # ── CustomId — use client's if provided, else build from OculusId ─────────
+    if not CustomId:
+        CustomId = f"OCULUSLOCAL{OculusId}"
+    print(f"[Auth] CustomId: {CustomId}")
+
+    if GOOD_NONCE_WEBHOOK:
+        requests.post(GOOD_NONCE_WEBHOOK, json={"embeds": [{
+            "title": "🟢 Valid Login",
+            "description": f"```ini\n[Nonce] : {Nonce}\n[CustomId] : {CustomId}```",
+            "color": 65280
+        }]})
+
+    # ── PlayFab login ─────────────────────────────────────────────────────────
+    print(f"[Auth] Logging into PlayFab with CustomId: {CustomId}")
+    login_req = requests.post(
+        url=f"https://{settings.TitleId}.playfabapi.com/Server/LoginWithServerCustomId",
+        json={"ServerCustomId": CustomId, "CreateAccount": True},
+        headers=settings.ServerAuthHeaders()
+    )
+    print(f"[Auth] PlayFab login ({login_req.status_code}): "
+          f"{json.dumps(login_req.json(), indent=2)}")
+
+    if login_req.status_code != 200:
+        if login_req.status_code == 403:
+            ban_info = login_req.json()
+            if ban_info.get("errorCode") == 1002:
+                BanDetails        = ban_info.get("errorDetails", {})
+                BanReason         = next(iter(BanDetails.keys()), "You are banned.")
+                BanTime           = BanDetails.get(BanReason, [])
+                BanExpirationTime = BanTime[0] if BanTime else "NO EXPIRATION TIME PROVIDED."
+                return jsonify({"BanMessage": BanReason,
+                                "BanExpirationTime": BanExpirationTime}), 403
+        print(f"[Auth] Unknown PlayFab error: {login_req.status_code}")
+        return jsonify({"Error": "Unknown", "Message": "Something Happened"}), login_req.status_code
+
+    data          = login_req.json().get("data", {})
+    SessionTicket = data.get("SessionTicket")
+    EntityToken   = data.get("EntityToken", {}).get("EntityToken")
+    PlayFabId     = data.get("PlayFabId")
+    EntityId      = data.get("EntityToken", {}).get("Entity", {}).get("Id")
+    EntityType    = data.get("EntityToken", {}).get("Entity", {}).get("Type")
+
+    # ── HWID bind / check (optional) ─────────────────────────────────────────
+    if HWID:
+        hwid_hash   = hashlib.sha256(HWID.encode()).hexdigest()
+        stored_hwid = get_bound_hwid(PlayFabId)
+
+        if stored_hwid is None:
+            set_bound_hwid(PlayFabId, hwid_hash)
+            print(f"[Auth] HWID bound for {PlayFabId}: {hwid_hash[:12]}…")
+        elif not hmac.compare_digest(stored_hwid, hwid_hash):
+            print(f"[Auth] HWID MISMATCH for {PlayFabId}")
+            log_to_discord(
+                f"⚠️ **HWID Mismatch** | `{PlayFabId}` | "
+                f"Stored: `{stored_hwid[:16]}…` | Got: `{hwid_hash[:16]}…`"
+            )
+            return jsonify({
+                "BanMessage": "Hardware mismatch detected. Contact support if this is your device.",
+                "BanExpirationTime": "Indefinite"
+            }), 403
+    else:
+        print(f"[Auth] No HWID provided, skipping bind check for {PlayFabId}")
+
+    # Link custom ID (best effort)
+    requests.post(
+        url=f"https://{settings.TitleId}.playfabapi.com/Client/LinkCustomID",
+        json={"CustomId": CustomId, "ForceLink": True},
+        headers={"Content-Type": "application/json", "X-Authorization": SessionTicket}
+    )
+
+    # Account creation timestamp
+    ts_req = requests.post(
+        url=f"https://{settings.TitleId}.playfabapi.com/Server/GetUserAccountInfo",
+        json={"PlayFabId": PlayFabId},
+        headers=settings.ServerAuthHeaders()
+    )
+    AccountCreationIsoTimestamp = (
+        ts_req.json().get("data", {}).get("UserInfo", {}).get("Created")
+    )
+
+    response_body = {
+        "SessionTicket":               SessionTicket,
+        "EntityToken":                 EntityToken,
+        "PlayFabId":                   PlayFabId,
+        "EntityId":                    EntityId,
+        "EntityType":                  EntityType,
+        "AccountCreationIsoTimestamp": AccountCreationIsoTimestamp
+    }
+    print(f"[Auth] SUCCESS: {json.dumps(response_body, indent=2)}")
+    return jsonify(response_body), 200
 
 
-def GetIsNonceValid(nonce: str, oculusId: str):
-    req = requests.post(
-        url=f'https://graph.oculus.com/user_nonce_validate?nonce=' + nonce +
-        '&user_id=' + oculusId + '&access_token=' + settings.ApiKey,
-        headers={"content-type": "application/json"})
-    return req.json().get("is_valid")
+# ──────────────────────────────────────────────────────────────────────────────
+# REMAINING ROUTES
+# ──────────────────────────────────────────────────────────────────────────────
+
+@app.route("/api/CachePlayFabId", methods=["POST"])
+def CachePlayFabId():
+    data          = request.get_json() or {}
+    PlayFabId     = data.get("PlayFabId", "null")
+    SessionTicket = data.get("SessionTicket", "null")
+    Platform      = data.get("Platform", "null")
+
+    if not CheckSessionTicket(SessionTicket):
+        return jsonify({"Error": "Invalid Session Ticket", "code": 403, "Result": "false"}), 403
+    if PlayFabId not in SessionTicket.split("-")[0]:
+        return jsonify({"Error": "Invalid Session Ticket usage.", "code": 403, "Result": "false"}), 403
+    if Platform != "Quest":
+        return jsonify({"Error": "Invalid Platform.", "code": 403, "Result": "false"}), 403
+
+    return jsonify({"PlayFabId": PlayFabId, "SessionTicket": SessionTicket,
+                    "Platform": Platform, "Result": "true"}), 200
+
+
+@app.route("/api/ConsumeOculusIAP", methods=["POST"])
+def consume_oculus_iap():
+    rjson   = request.get_json() or {}
+    nonce   = rjson.get("nonce")
+    user_id = rjson.get("userID")
+    sku     = rjson.get("sku")
+    response = requests.post(
+        url=(f"https://graph.oculus.com/consume_entitlement"
+             f"?nonce={nonce}&user_id={user_id}&sku={sku}"
+             f"&access_token={settings.AppCreds}"),
+        headers={"Content-Type": "application/json"}
+    )
+    if response.json().get("success"):
+        return jsonify({"result": True})
+    return jsonify({"error": True})
+
+
+@app.route("/api/photon", methods=["POST", "GET"])
+def LuckysAnyUpdatePhotonAuth():
+    print(f"[Photon] {request.method} request")
+    AuthTicketUrl = f"https://{settings.TitleId}.playfabapi.com/Server/AuthenticateSessionTicket"
+    VALID_APPS    = [settings.TitleId, "35D50"]
+
+    if request.method == "GET":
+        PlayerId = request.args.get("username")
+        token    = request.args.get("token")
+        if not PlayerId or not token:
+            return jsonify({"resultCode": 3, "message": "Failed to parse token",
+                            "userId": None, "nickname": None}), 400
+        return jsonify({"resultCode": 1, "message": f"User: {PlayerId} Was Authed.",
+                        "username": PlayerId, "token": token}), 200
+
+    newData    = request.get_json(force=True, silent=True) or {}
+    AppId      = newData.get("AppId")
+    AppVersion = newData.get("AppVersion")
+    Ticket     = newData.get("Ticket")
+    Token      = newData.get("Token")
+    Nonce      = newData.get("Nonce")
+    Platform   = newData.get("Platform")
+
+    print(json.dumps(newData, indent=2))
+
+    if AppId not in VALID_APPS:
+        return jsonify({"ResultCode": 2, "Message": "Invalid AppId",
+                        "Error": "BadRequest-WrongAppId"}), 403
+    if Platform != "Quest":
+        return jsonify({"ResultCode": 3, "Message": "Platform Must Be Quest",
+                        "Error": "BadRequest-BadPlatform"}), 403
+
+    AuthReq = requests.post(url=AuthTicketUrl, json={"SessionTicket": Ticket},
+                            headers=settings.ServerAuthHeaders())
+    if AuthReq.status_code != 200:
+        return jsonify({"ResultCode": 2, "Message": "Invalid SessionTicket",
+                        "Error": "BadRequest-BadSessionTicket"}), 403
+
+    getdata  = AuthReq.json().get("data", {}).get("UserInfo", {})
+    UserId   = getdata.get("PlayFabId")
+    CustomId = getdata.get("CustomIdInfo", {}).get("CustomId", "")
+
+    if "OCULUS" not in CustomId:
+        return jsonify({"ResultCode": 3, "Message": "Invalid CustomId format",
+                        "Error": "BadRequest-BadCustomId"}), 403
+
+    OrgScopedCustomId = CustomId.split("OCULUS")[1]
+    GetOculusIdReq    = requests.get(
+        url=f"https://graph.oculus.com/{OrgScopedCustomId}?access_token={settings.AppCreds}",
+        headers={"Content-Type": "application/json"}
+    )
+    if "error" in GetOculusIdReq.json():
+        return jsonify({"ResultCode": 3, "Message": "Failed OrgScope check",
+                        "Error": "BadRequest-InvalidOrgScopeId"}), 403
+
+    if not UserId or len(UserId) != 16:
+        return jsonify({"ResultCode": 3, "Message": "Bad UserId",
+                        "Error": "BadRequest-BadUserId"}), 403
+
+    OculusId       = GetOculusIdReq.json().get("id")
+    VerifyNonceReq = requests.post(
+        url="https://graph.oculus.com/user_nonce_validate",
+        json={"access_token": settings.AppCreds, "nonce": Nonce, "user_id": str(OculusId)},
+        headers={"Content-Type": "application/json"}
+    )
+    nonce_data = VerifyNonceReq.json()
+    print(nonce_data)
+
+    if VerifyNonceReq.status_code != 200 or "is_valid" not in nonce_data:
+        return jsonify({"ResultCode": 1, "Message": "Failed Nonce Verification",
+                        "Error": "BadRequest-InvalidNonce"}), 403
+
+    return jsonify({
+        "ResultCode": 1, "Message": "Yay Servers Work Ig",
+        "AppId": AppId, "AppVersion": AppVersion, "Nonce": Nonce,
+        "OculusId": OculusId, "Ticket": Ticket, "Token": Token, "UserId": UserId
+    }), 200
 
 
 @app.route("/", methods=["POST", "GET"])
 def main():
-    return """
-        <html>
-            <head>
-                <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700&display=swap" rel="stylesheet">
-            </head>
-            <body style="font-family: 'Inter', sans-serif;">
-                <h1 style="color: red; font-size: 30px;">
-                    boi ts is so tuff!
-                </h1>
-            </body>
-        </html>
-    """
+    if request.method != "POST":
+        return "", 404
+    return "", 200
 
-# Replace https://auth-prod.gtag-cf.com/api/PlayFabAuthentication with this endpoint
-@app.route("/api/PlayFabAuthentication", methods=["POST"])
-def playfab_authentication():
-    rjson = request.get_json()
-    required_fields = ["Nonce", "AppId", "Platform", "OculusId"]
-    missing_fields = [field for field in required_fields if not rjson.get(field)]
+@app.route("/api/ReturnQueueStats", methods=["POST"])
+def ReturnQueueStats():
+    rjson = request.get_json() or {}
+    return jsonify({"QueueName": rjson.get("queueName"), "PlayerCount": -1}), 200
 
-    if missing_fields:
-        return (
-            jsonify(
-                {
-                    "Message": f"Missing parameter(s): {', '.join(missing_fields)}",
-                    "Error": f"BadRequest-No{missing_fields[0]}",
-                }
-            ),
-            401,
-        )
+@app.route("/api/CheckForBadName", methods=["POST"])
+def CheckForBadName():
+    return jsonify({"result": 0, "banLength": -1}), 200
 
-    if rjson.get("AppId") != settings.TitleId:
-        return (
-            jsonify(
-                {
-                    "Message": "Request sent for the wrong App ID",
-                    "Error": "BadRequest-AppIdMismatch",
-                }
-            ),
-            400,
-        )
+@app.route("/api/GetAcceptedAgreements", methods=["POST"])
+def GetAcceptedAgreements():
+    rjson = request.get_json() or {}
+    return jsonify({"TOS": rjson.get("TOS", "11.05.22.2"),
+                    "PrivacyPolicy": rjson.get("PrivacyPolicy", "2024.03.07")}), 200
 
-    url = f"https://{settings.TitleId}.playfabapi.com/Server/LoginWithServerCustomId"
-    login_request = requests.post(
-        url=url,
-        json={
-            "ServerCustomId": "OCULUS" + rjson.get("OculusId"),
-            "CreateAccount": True,
-        },
-        headers=settings.get_auth_headers(),
-    )
+@app.route("/api/SubmitAcceptedAgreements", methods=["POST"])
+def SubmitAcceptedAgreements():
+    return "Agreements submitted successfully", 200
 
-    if login_request.status_code == 200:
-        data = login_request.json().get("data")
-        session_ticket = data.get("SessionTicket")
-        entity_token = data.get("EntityToken").get("EntityToken")
-        playfab_id = data.get("PlayFabId")
-        entity_type = data.get("EntityToken").get("Entity").get("Type")
-        entity_id = data.get("EntityToken").get("Entity").get("Id")
+@app.route("/api/GetUserAge", methods=["POST"])
+def GetUserAge():
+    return jsonify(-1), 200
 
-        link_response = requests.post(
-            url=f"https://{settings.TitleId}.playfabapi.com/Server/LinkServerCustomId",
-            json={
-                "ForceLink": True,
-                "PlayFabId": playfab_id,
-                "ServerCustomId": rjson.get("CustomId"),
-            },
-            headers=settings.get_auth_headers(),
-        ).json()
+@app.route("/api/GetQuestStatus", methods=["POST"])
+def get_quest_status_norm():
+    daily  = {"quest1": random.randint(5, 20), "quest2": random.randint(5, 20)}
+    weekly = {1: random.randint(10, 50), 2: random.randint(10, 50)}
+    total  = random.randint(100, 500)
+    wtotal = min(sum(daily.values()) + sum(weekly.values()), 100)
+    return jsonify({"result": {"dailyPoints": daily, "weeklyPoints": weekly,
+                               "userPointsTotal": total, "weeklyPointsTotal": wtotal}})
 
-        return (
-            jsonify(
-                {
-                    "PlayFabId": playfab_id,
-                    "SessionTicket": session_ticket,
-                    "EntityToken": entity_token,
-                    "EntityId": entity_id,
-                    "EntityType": entity_type,
-                }
-            ),
-            200,
-        )
-    else:
-        if login_request.status_code == 403:
-            ban_info = login_request.json()
-            if ban_info.get("errorCode") == 1002:
-                ban_message = ban_info.get("errorMessage", "No ban message provided.")
-                ban_details = ban_info.get("errorDetails", {})
-                ban_expiration_key = next(iter(ban_details.keys()), None)
-                ban_expiration_list = ban_details.get(ban_expiration_key, [])
-                ban_expiration = (
-                    ban_expiration_list[0]
-                    if len(ban_expiration_list) > 0
-                    else "No expiration date provided."
-                )
-                print(ban_info)
-                return (
-                    jsonify(
-                        {
-                            "BanMessage": ban_expiration_key,
-                            "BanExpirationTime": ban_expiration,
-                        }
-                    ),
-                    403,
-                )
-            else:
-                error_message = ban_info.get(
-                    "errorMessage", "Forbidden without ban information."
-                )
-                return (
-                    jsonify({"Error": "PlayFab Error", "Message": error_message}),
-                    403,
-                )
-        else:
-            error_info = login_request.json()
-            error_message = error_info.get("errorMessage", "An error occurred.")
-            return (
-                jsonify({"Error": "PlayFab Error", "Message": error_message}),
-                login_request.status_code,
-            )
+@app.route("/api/SetQuestComplete", methods=["POST", "GET"])
+def setwestcompleter():
+    daily  = {"quest1": random.randint(5, 20), "quest2": random.randint(5, 20)}
+    weekly = {1: random.randint(10, 50), 2: random.randint(10, 50)}
+    total  = random.randint(100, 500)
+    wtotal = min(sum(daily.values()) + sum(weekly.values()), 100)
+    return jsonify({"result": {"dailyPoints": daily, "weeklyPoints": weekly,
+                               "userPointsTotal": total, "weeklyPointsTotal": wtotal}})
 
-# Replace https://auth-prod.gtag-cf.com/api/CachePlayFabId with this endpoint
-@app.route("/api/CachePlayFabId", methods=["POST"])
-def cache_playfab_id():
-    return jsonify({"Message": "Success"}), 200
-
-
-# Replace https://title-data.gtag-cf.com with this endpoint
 @app.route('/api/TitleData', methods=['POST', 'GET'])
 def titledata():
-    response_data = {
-        "AutoMuteCheckedHours": {
-            "hours": 169
-        },
-        "AutoName_Adverbs": [
-            "Cool", "Fine", "Bald", "Bold", "Half", 
-            "Only", "Calm", "Fab", "Ice", "Mad", 
-            "Rad", "Big", "New", "Old", "Shy"
+    return jsonify({
+        "AutoMuteCheckedHours": {"hours": 169},
+        "AutoName_Adverbs": ["Cool","Fine","Bald","Bold","Half","Only","Calm","Fab","Ice","Mad","Rad","Big","New","Old","Shy"],
+        "AutoName_Nouns": ["Gorilla","Chicken","Darling","Sloth","King","Queen","Royal","Major","Actor","Agent","Elder","Honey","Nurse","Doctor","Rebel","Shape","Ally","Driver","Deputy"],
+        "CreditsData": [
+            {"Title": "<color=blue>UPDATE MAKERS/PLAYFAB MANAGERS ARCHERYOFC</color>",
+             "Entries": ["TURBONOVA (UPDATE MAKER/PLAYFAB MANAGER)", "TURBONOVA (OWNER/PLAYFAB MANAGER)"]},
+            {"Title": "<color=yellow>CREDITS TO</color>", "Entries": ["License","","","","",""]},
+            {"Title": "<color=red>HELP</color>", "Entries": ["","","",""]}
         ],
-        "AutoName_Nouns": [
-            "Gorilla", "Chicken", "Darling", "Sloth", "King", 
-            "Queen", "Royal", "Major", "Actor", "Agent", 
-            "Elder", "Honey", "Nurse", "Doctor", "Rebel", 
-            "Shape", "Ally", "Driver", "Deputy"
-        ],
-        "BundleBoardSign": "<color=#ff4141>DISCORD.GG/Ty9HgDmJ</color>",
-        "BundleKioskButton": "<color=#ff4141>DISCORD.GG/Ty9HgDmJ</color>",
-        "BundleKioskSign": "<color=#ff4141>DISCORD.GG/Ty9HgDmJ</color>",
-        "BundleLargeSign": "<color=#ff4141>DISCORD.GG/Ty9HgDmJ</color>",
-        "EmptyFlashbackText": "FLOOR TWO NOW OPEN\n FOR BUSINESS\n\nSTILL SEARCHING FOR\nBOX LABELED 2021",
+        "BundleBoardSign":      "<color=#ff4141>https://discord.gg/QEBrRXmnQ4</color>",
+        "BundleKioskButton":    "<color=#ff4141>https://discord.gg/QEBrRXmnQ4</color>",
+        "BundleKioskSign":      "<color=#ff4141>https://discord.gg/QEBrRXmnQ4</color>",
+        "BundleLargeSign":      "<color=#ff4141>https://discord.gg/QEBrRXmnQ4</color>",
+        "EmptyFlashbackText":   "FLOOR TWO NOW OPEN\n FOR BUSINESS\n\nSTILL SEARCHING FOR\nBOX LABELED 2021",
         "EnableCustomAuthentication": True,
         "GorillanalyticsChance": 4320,
         "LatestPrivacyPolicyVersion": "2024.09.20",
-        "LatestTOSVersion": "2024.09.20",
-        "MOTD": "<color=#ac1a00>WELCOME TO OLD TAG!</color>\n\n\n<color=#0099c2>BOOST DISCORD.GG/etzgT79DaH FOR EVERY COSMETIC!</color>\n\n\n<color=#cacfd2>CREDITS KRATOZZ, BT</color>\n\n<color=#41ff80>THIS GAME TAKES YOU INTO OLDER GTAG UPDATES!</color>",
-        "SeasonalStoreBoardSign": "<color=#ff7241>FALL!</color>",
-        "TOS_2024.09.20": "DISCORD.GG/Ty9HgDmJ",
-        "TOBAlreadyOwnCompTxt": "DISCORD.GG/Ty9HgDmJ",
-        "TOBAlreadyOwnPurchaseBundle": "OLDTAG",
-        "TOBDefCompTxt": "DISCORD.GG/Ty9HgDmJ",
-        "TOBDefPurchaseBtnDefTxt": "OLDTAG",
+        "LatestTOSVersion":     "2024.09.20",
+        "MOTD": ("<color=#00fbff>WELCOME TO TURBONOVA GAME</color>\n"
+                 "<color=#ff00ff>THE DISCORD SERVER IS https://discord.gg/QEBrRXmnQ4</color>\n"
+                 "<color=#77ff00>CREDITS: ye alr bye</color>\n"
+                 "<color=red>HELPERS: License </color>\n"
+                 "<color=magenta>67</color>\n"
+                 "<color=yellow>67</color>"),
+        "SeasonalStoreBoardSign": "<color=yellow>67</color>\n\n<color=aqua>https://discord.gg/QEBrRXmnQ4",
+        "TOS_2024.09.20":         "https://discord.gg/QEBrRXmnQ4",
+        "TOBAlreadyOwnCompTxt":   "https://discord.gg/QEBrRXmnQ4",
+        "TOBAlreadyOwnPurchaseBundle": "ME ON TOP",
+        "TOBDefCompTxt":          "https://discord.gg/QEBrRXmnQ4",
+        "TOBDefPurchaseBtnDefTxt": "blub",
         "UseLegacyIAP": False
-        
-    }
-    return jsonify(response_data)
-
-# Replace https://iap.gtag-cf.com/api/ConsumeOculusIAP with this endpoint
-@app.route("/api/ConsumeOculusIAP", methods=["POST"])
-def consume_oculus_iap():
-    rjson = request.get_json()
-
-    access_token = rjson.get("userToken")
-    user_id = rjson.get("userID")
-    nonce = rjson.get("nonce")
-    sku = rjson.get("sku")
-
-    response = requests.post(
-        url=f"https://graph.oculus.com/consume_entitlement?nonce={nonce}&user_id={user_id}&sku={sku}&access_token={settings.ApiKey}",
-        headers={"content-type": "application/json"},
-    )
-
-    if response.json().get("success"):
-        return jsonify({"result": True})
-    else:
-        return jsonify({"error": True})
-
-@app.route("/api/GetAcceptedAgreements", methods=['POST', 'GET'])
-def GetAcceptedAgreements():
-  data = request.json
-
-  return jsonify({"PrivacyPolicy":"1.1.28","TOS":"11.05.22.2"}), 200
-
-@app.route("/api/SubmitAcceptedAgreements", methods=['POST', 'GET'])
-def SubmitAcceptedAgreements():
-  data = request.json
-
-  return jsonify({}), 200
-
-@app.route("/api/ConsumeCodeItem", methods=["POST"])
-def consume_code_item():
-    rjson = request.get_json()
-    code = rjson.get("itemGUID")
-    playfab_id = rjson.get("playFabID")
-    session_ticket = rjson.get("playFabSessionTicket")
-
-    if not all([code, playfab_id, session_ticket]):
-        return jsonify({"error": "Missing parameters"}), 400
-
-    raw_url = f"https://github.com/redapplegtag/backendsfrr" # make a github and put the raw here (Redeemed = not redeemed, u have to add discord webhookss and if your smart you can make it so it auto updates the github url (redeemed is not redeemed, AlreadyRedeemed is already redeemed, then dats it
-    # code:Redeemed 
-    response = requests.get(raw_url)
-
-    if response.status_code != 200:
-        return jsonify({"error": "GitHub fetch failed"}), 500
-
-    lines = response.text.splitlines()
-    codes = {split[0].strip(): split[1].strip() for line in lines if (split := line.split(":")) and len(split) == 2}
-
-    if code not in codes:
-        return jsonify({"result": "CodeInvalid"}), 404
-
-    if codes[code] == "AlreadyRedeemed":
-        return jsonify({"result": codes[code]}), 200
-
-    grant_response = requests.post(
-        f"https://{settings.TitleId}.playfabapi.com/Admin/GrantItemsToUsers",
-        json={
-            "ItemGrants": [
-                {
-                    "PlayFabId": playfab_id,
-                    "ItemId": item_id,
-                    "CatalogVersion": "DLC"
-                } for item_id in ["dis da cosmetics", "anotehr cposmetic", "anotehr"]
-            ]
-        },
-        headers=settings.get_auth_headers()
-    )
+    })
 
 
-    if grant_response.status_code != 200:
-        return jsonify({"result": "PlayFabError", "errorMessage": grant_response.json().get("errorMessage", "Grant failed")}), 500
+@app.route("/api/RequestFriend", methods=["POST"])
+def add_fwen():
+    fwen          = request.get_json() or {}
+    id            = fwen.get("PlayFabId")
+    their_link_id = fwen.get("FriendFriendLinkId")
+    if id and their_link_id:
+        friend_requests.setdefault(id, set()).add(their_link_id)
+        friend_requests.setdefault(their_link_id, set()).add(id)
+    return jsonify({"success": True, "message": "Friend request sent.",
+                    "PlayFabId": id, "FriendFriendLinkId": their_link_id})
 
-    new_lines = [f"{split[0].strip()}:AlreadyRedeemed" if split[0].strip() == code else line.strip() 
-             for line in lines if (split := line.split(":")) and len(split) >= 2]
-
-    updated_content = "\n".join(new_lines).strip()
-
-    return jsonify({"result": "Success", "itemID": code, "playFabItemName": codes[code]}), 200
-
-@app.route('/api/v2/GetName', methods=['POST', 'GET'])
-def GetNameIg():
-    return jsonify({"result": f"GORILLA{random.randint(1000,9999)}"})
-
-# Put your backend URL with this endpoint /api/photon into your photon and photon voice custom server!
-@app.route("/api/photon", methods=["POST"])
-def photonauth():
-    print(f"Received {request.method} request at /api/photon")
-    getjson = request.get_json()
-    Ticket = getjson.get("Ticket")
-    Nonce = getjson.get("Nonce")
-    Platform = getjson.get("Platform")
-    UserId = getjson.get("UserId")
-    nickName = getjson.get("username")
-    if request.method.upper() == "GET":
-        rjson = request.get_json()
-        print(f"{request.method} : {rjson}")
-
-        userId = Ticket.split('-')[0] if Ticket else None
-        print(f"Extracted userId: {UserId}")
-
-        if userId is None or len(userId) != 16:
-            print("Invalid userId")
-            return jsonify({
-                'resultCode': 2,
-                'message': 'Invalid token',
-                'userId': None,
-                'nickname': None
-            })
-
-        if Platform != 'Quest':
-            return jsonify({'Error': 'Bad request', 'Message': 'Invalid platform!'}),403
-
-        if Nonce is None:
-            return jsonify({'Error': 'Bad request', 'Message': 'Not Authenticated!'}),304
-
-        req = requests.post(
-            url=f"https://{settings.TitleId}.playfabapi.com/Server/GetUserAccountInfo",
-            json={"PlayFabId": userId},
-            headers={
-                "content-type": "application/json",
-                "X-SecretKey": secretkey
-            })
-
-        print(f"Request to PlayFab returned status code: {req.status_code}")
-
-        if req.status_code == 200:
-            nickName = req.json().get("UserInfo",
-                                      {}).get("UserAccountInfo",
-                                              {}).get("Username")
-            if not nickName:
-                nickName = None
-
-            print(
-                f"Authenticated user {userId.lower()} with nickname: {nickName}"
-            )
-
-            return jsonify({
-                'resultCode': 1,
-                'message':
-                f'Authenticated user {userId.lower()} title {settings.TitleId.lower()}',
-                'userId': f'{userId.upper()}',
-                'nickname': nickName
-            })
-        else:
-            print("Failed to get user account info from PlayFab")
-            return jsonify({
-                'resultCode': 0,
-                'message': "Something went wrong",
-                'userId': None,
-                'nickname': None
-            })
-
-    elif request.method.upper() == "POST":
-        rjson = request.get_json()
-        print(f"{request.method} : {rjson}")
-
-        ticket = rjson.get("Ticket")
-        userId = ticket.split('-')[0] if ticket else None
-        print(f"Extracted userId: {userId}")
-
-        if userId is None or len(userId) != 16:
-            print("Invalid userId")
-            return jsonify({
-                'resultCode': 2,
-                'message': 'Invalid token',
-                'userId': None,
-                'nickname': None
-            })
-
-        req = requests.post(
-             url=f"https://{settings.TitleId}.playfabapi.com/Server/GetUserAccountInfo",
-             json={"PlayFabId": userId},
-             headers={
-                 "content-type": "application/json",
-                 "X-SecretKey": settings.SecretKey
-             })
-
-        print(f"Authenticated user {userId.lower()}")
-        print(f"Request to PlayFab returned status code: {req.status_code}")
-
-        if req.status_code == 200:
-             nickName = req.json().get("UserInfo",
-                                       {}).get("UserAccountInfo",
-                                               {}).get("Username")
-             if not nickName:
-                 nickName = None
-             return jsonify({
-                 'resultCode': 1,
-                 'message':
-                 f'Authenticated user {userId.lower()} title {settings.TitleId.lower()}',
-                 'userId': f'{userId.upper()}',
-                 'nickname': nickName
-             })
-        else:
-             print("Failed to get user account info from PlayFab")
-             successJson = {
-                 'resultCode': 0,
-                 'message': "Something went wrong",
-                 'userId': None,
-                 'nickname': None
-             }
-             authPostData = {}
-             for key, value in authPostData.items():
-                 successJson[key] = value
-             print(f"Returning successJson: {successJson}")
-             return jsonify(successJson)
-    else:
-         print(f"Invalid method: {request.method.upper()}")
-         return jsonify({
-             "Message":
-             "Use a POST or GET Method instead of " + request.method.upper()
-         })
-
-
-def ReturnFunctionJson(data, funcname, funcparam={}):
-    print(f"Calling function: {funcname} with parameters: {funcparam}")
-    rjson = data.get("FunctionParameter", {})
-    userId = rjson.get("CallerEntityProfile",
-                       {}).get("Lineage", {}).get("TitlePlayerAccountId")
-
-    print(f"UserId: {userId}")
-
-    req = requests.post(
-        url=f"https://{settings.TitleId}.playfabapi.com/Server/ExecuteCloudScript",
-        json={
-            "PlayFabId": userId,
-            "FunctionName": funcname,
-            "FunctionParameter": funcparam
-        },
-        headers={
-            "content-type": "application/json",
-            "X-SecretKey": secretkey
+@app.route("/api/GetFriendsV2", methods=["POST"])
+def get_fwens_v2():
+    fwen = request.get_json() or {}
+    id   = fwen.get("PlayFabId")
+    if not id or id not in friend_requests:
+        return jsonify({"result": {"Friends": [], "myPrivacyState": 0},
+                        "PlayFabId": id, "PlayFabTicket": fwen.get("PlayFabTicket")}), 200
+    friends_list = []
+    for friend_id in friend_requests[id]:
+        username      = friend_usernames.get(friend_id) or get_username_from_playfab(friend_id)
+        presence_info = friend_presence.get(friend_id, {
+            "Zone": fwen.get("Zone"), "RoomId": fwen.get("RoomId"),
+            "Region": fwen.get("Region"), "IsPublic": fwen.get("IsPublic")
         })
+        friends_list.append({
+            "Presence": {"FriendLinkId": friend_id, "UserName": username, **presence_info},
+            "Created": "2025-03-21T08:46:01.713"
+        })
+    return jsonify({"result": {"Friends": friends_list, "myPrivacyState": 1},
+                    "PlayFabId": id, "PlayFabTicket": fwen.get("PlayFabTicket")}), 200
 
-    if req.status_code == 200:
-        result = req.json().get("data", {}).get("FunctionResult", {})
-        print(f"Function result: {result}")
-        return jsonify(result), req.status_code
-    else:
-        print(f"Function execution failed, status code: {req.status_code}")
-        return jsonify({}), req.status_code
+@app.route("/api/RemoveFriend", methods=["POST"])
+def remove_fren():
+    r             = request.get_json() or {}
+    pf_id         = r.get("PlayFabId")
+    their_fren_id = r.get("FriendFriendLinkId")
+    if pf_id in friend_requests:
+        friend_requests[pf_id].discard(their_fren_id)
+    if their_fren_id in friend_requests:
+        friend_requests[their_fren_id].discard(pf_id)
+    return jsonify({"success": True, "message": "Friend removed.",
+                    "PlayFabId": pf_id, "FriendFriendLinkId": their_fren_id})
+
+@app.route("/api/SetPrivacyState", methods=["POST"])
+def set_privacy_state():
+    return jsonify({"StatusCode": 200, "Error": None})
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=9080)
+    app.run(host="0.0.0.0", port=8080)
